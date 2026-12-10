@@ -78,6 +78,7 @@ function stopCamera() {
   stopTracks();
   reset();
   hands = [];
+  face = null;
   frame = target = null;
   leaving = [];
   ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -185,9 +186,13 @@ function drawLayer(layer, now, out) {
   ctx.clip();
   if (c.mirror) { ctx.translate(c.W, 0); ctx.scale(-1, 1); }
   ctx.drawImage(video, c.x, c.y, c.w, c.h);
+  const d = window.devicePixelRatio || 1;
+  ctx.setTransform(d, 0, 0, d, 0, 0);
+  drawFace();
   ctx.restore();
 }
 
+let faceTime = -1;
 function loop(now) {
   if (video.readyState >= 2) {
     if (tracker && enabled && video.currentTime !== lastVideoTime) {
@@ -195,6 +200,7 @@ function loop(now) {
       hands = tracker.detectForVideo(video, performance.now()).landmarks.map(readHand);
       update(now);
     }
+    if (video.currentTime !== faceTime) { faceTime = video.currentTime; trackFace(); }
     const W = stage.clientWidth, H = stage.clientHeight, d = window.devicePixelRatio || 1;
     if (canvas.width !== Math.round(W * d) || canvas.height !== Math.round(H * d)) {
       canvas.width = Math.round(W * d);
@@ -205,6 +211,7 @@ function loop(now) {
     const ease = 1 - Math.exp(-Math.min(.05, (now - lastTick) / 1000) * 14);
     lastTick = now;
     if (frame && target) for (const k in target) frame[k] += (target[k] - frame[k]) * ease;
+    drawFace();
     const out = Math.min(1, (now - leftAt) / 350);
     if (out < 1) leaving.forEach(l => drawLayer(l, now, out));
     layers.forEach(l => drawLayer(l, now, 0));
@@ -236,3 +243,103 @@ $('full').onclick = () => {
   else if ($('app').requestFullscreen) $('app').requestFullscreen();
 };
 say('Press Start camera, raise both hands wide, then hold still.');
+
+// ---------- Face filters ----------
+const FACE_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+const FILTERS = ['off', 'cat ears', 'heart glasses', 'flower crown'];
+let filter = 0, faceTracker = null, faceLoading = false, face = null, faceTick = 0;
+
+const filterButton = document.createElement('button');
+filterButton.textContent = 'Filter: off';
+filterButton.onclick = () => {
+  filter = (filter + 1) % FILTERS.length;
+  filterButton.textContent = 'Filter: ' + FILTERS[filter];
+  face = null;
+  if (filter) loadFace();
+};
+document.querySelector('nav').appendChild(filterButton);
+
+async function loadFace() {
+  if (faceTracker || faceLoading) return;
+  faceLoading = true;
+  say('Loading face filter...');
+  try {
+    const { FilesetResolver, FaceLandmarker } = await import(VERSION + '/vision_bundle.mjs');
+    const files = await FilesetResolver.forVisionTasks(VERSION + '/wasm');
+    faceTracker = await FaceLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: FACE_MODEL }, runningMode: 'VIDEO', numFaces: 1 });
+    say('');
+  } catch (e) { say('Face filter did not load. Tap Filter to retry.'); }
+  faceLoading = false;
+}
+// Every other video frame, to keep hand tracking smooth.
+function trackFace() {
+  if (!filter || !faceTracker || faceTick++ % 2) return;
+  const marks = faceTracker.detectForVideo(video, performance.now()).faceLandmarks[0];
+  if (!marks) { face = null; return; }
+  const c = cover();
+  const next = [33, 263, 234, 454, 10, 1].map(i => {
+    const x = c.x + marks[i].x * c.w;
+    return { x: c.mirror ? c.W - x : x, y: c.y + marks[i].y * c.h };
+  });
+  face = face ? next.map((p, i) => ({ x: (p.x + face[i].x) / 2, y: (p.y + face[i].y) / 2 })) : next;
+}
+function drawFace() {
+  if (!filter || !face) return;
+  const [e1, e2, side1, side2, top, nose] = face;
+  const [l, r] = e1.x < e2.x ? [e1, e2] : [e2, e1];
+  const w = dist(side1, side2), angle = Math.atan2(r.y - l.y, r.x - l.x);
+  const eyes = { x: (l.x + r.x) / 2, y: (l.y + r.y) / 2 };
+  ctx.save();
+  ctx.translate(eyes.x, eyes.y);
+  ctx.rotate(angle);
+  const up = -dist(eyes, top), down = dist(eyes, nose), gap = dist(l, r) * .36;
+  const shape = (color, pts) => {
+    ctx.beginPath();
+    pts.forEach(([x, y]) => ctx.lineTo(x * w, y));
+    ctx.fillStyle = color;
+    ctx.fill();
+  };
+  const circle = (x, y, radius, color) => { ctx.beginPath(); ctx.arc(x, y, radius, 0, 7); ctx.fillStyle = color; ctx.fill(); };
+  if (filter === 1) {
+    [-1, 1].forEach(k => {
+      shape('#2b2230', [[k * .5, up * .7], [k * .45, up - w * .36], [k * .12, up * 1.08]]);
+      shape('#f28ca8', [[k * .43, up * .9], [k * .41, up - w * .23], [k * .22, up * 1.08]]);
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 2;
+      [-.06, 0, .06].forEach(dy => {
+        ctx.beginPath();
+        ctx.moveTo(k * w * .16, down + dy * w * .4);
+        ctx.lineTo(k * w * .55, down + dy * w);
+        ctx.stroke();
+      });
+    });
+    circle(0, down, w * .05, '#f28ca8');
+  }
+  if (filter === 2) {
+    ctx.strokeStyle = '#ff3d7f';
+    ctx.lineWidth = w * .025;
+    [-gap / .72, gap / .72].forEach(x => {
+      const s = w * .19;
+      ctx.beginPath();
+      ctx.moveTo(x, s);
+      ctx.bezierCurveTo(x - s * 1.8, -s * .1, x - s * .8, -s * 1.3, x, -s * .4);
+      ctx.bezierCurveTo(x + s * .8, -s * 1.3, x + s * 1.8, -s * .1, x, s);
+      ctx.fillStyle = '#ff3d7f66';
+      ctx.fill();
+      ctx.stroke();
+    });
+    ctx.beginPath();
+    ctx.moveTo(-w * .07, -w * .03);
+    ctx.lineTo(w * .07, -w * .03);
+    ctx.stroke();
+  }
+  if (filter === 3) {
+    for (let i = -3; i <= 3; i++) {
+      const x = i * w * .16, y = up + i * i * w * .014;
+      for (let p = 0; p < 5; p++) circle(x + Math.cos(p * 1.26) * w * .05, y + Math.sin(p * 1.26) * w * .05, w * .045, i % 2 ? '#ffd1e0' : '#c9b6ff');
+      circle(x, y, w * .035, '#ffc93c');
+    }
+  }
+  ctx.restore();
+}
